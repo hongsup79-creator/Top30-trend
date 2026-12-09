@@ -63,7 +63,7 @@ def daily_top(price: pd.DataFrame, meta: dict, vol: pd.DataFrame | None = None, 
         for code, c in cand:
             o = official.get((d, code))
             if o:
-                items.append((code, float(o["chg"]), float(o["close"]), o.get("vol"), "krx"))
+                items.append((code, float(o["chg"]), float(o["close"]), o.get("vol"), o.get("src", "krx")))
             else:
                 v = float(vol.at[dt, code]) if vol is not None else np.nan
                 items.append((code, float(c), float(price.at[dt, code]), v, "chart"))
@@ -134,3 +134,28 @@ def build_summary(boards: dict) -> dict:
         "momentum": momentum,
         "recurring": recurring[:50],
     }
+
+
+def krx_fix(naver: dict, yahoo: dict, tol: float = 0.005) -> dict:
+    """네이버 일별 시세(넥스트레이드 애프터마켓 포함 통합 종가)를 거래소 정규장 종가로 바로잡음.
+    naver: {YYYYMMDD: {chg, close, vol, high, low}}, yahoo: {YYYYMMDD: 정규장 종가}
+    야후 종가가 그날 네이버 고가~저가 안에 있고 전날 값도 있을 때만 채택(엉뚱한 값 차단).
+    채택하면 src="krx", 아니면 네이버 값 그대로 src="naver"."""
+    days = sorted(naver)
+    out = {}
+    for i, d in enumerate(days):
+        o = dict(naver[d])
+        y = yahoo.get(d)
+        pd_ = days[i - 1] if i else None
+        yp = yahoo.get(pd_) if pd_ else None
+
+        def inside(v, row):
+            lo, hi = row.get("low"), row.get("high")
+            return bool(v and lo and hi and lo * (1 - tol) <= v <= hi * (1 + tol))
+
+        if y and yp and inside(y, o) and inside(yp, naver[pd_]):
+            o.update(chg=round((y / yp - 1) * 100, 2), close=float(y), src="krx")
+        else:
+            o["src"] = "naver"
+        out[d] = o
+    return out

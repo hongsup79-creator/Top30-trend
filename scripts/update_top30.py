@@ -6,8 +6,11 @@ TOP30 트렌드 데이터 생성 스크립트
 
 데이터 출처 (로그인 불필요, Stock Trend Radar와 동일)
   - 종목·업종·시가총액 : 네이버 업종 분류 (m.stock.naver.com/api/stocks/industry)
-  - 후보 선정용 종가   : 네이버 차트 (fchart.stock.naver.com) — 넥스트레이드 애프터마켓이 섞일 수 있음
-  - 공식 등락률·종가   : 네이버 증권 일별 시세 (m.stock.naver.com/api/stock/{코드}/price) — 거래소 정규장 기준
+  - 후보 선정용 종가   : 네이버 차트 (fchart.stock.naver.com) — 넥스트레이드 애프터마켓이 섞인 통합 종가
+  - 후보 거래량·고저가 : 네이버 증권 일별 시세 (m.stock.naver.com/api/stock/{코드}/price) — 이것도 통합 종가
+  - 공식 등락률·종가   : 야후 파이낸스 일봉 (.KS/.KQ) — 거래소 정규장 종가.
+                        네이버 고가~저가 범위 안일 때만 채택, 아니면 네이버 값 사용(src="naver")
+    ※ '26.12. 진단: 네이버는 어떤 옵션으로도 통합 종가만 줌(코나아이 12/2 정규장 19,360 vs 네이버 22,450)
     → 차트로 날마다 상위 80개 후보를 뽑고, 후보만 공식 값으로 다시 순위를 매김
 
 결과
@@ -27,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from top30_core import build_summary, daily_top  # noqa: E402
+from top30_core import build_summary, daily_top, krx_fix  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,7 +42,7 @@ TOP_N = 30
 BACKFILL_DAYS = 70       # 처음 실행 시 약 3개월
 RECENT_DAYS = 10         # 평소: 최근 10거래일 다시 계산(정정 반영)
 WORKERS = 8              # 동시 요청 수 (너무 크면 네이버가 막을 수 있음)
-SCHEMA = 3               # 계산 방식이 바뀌면 올림 → 다음 실행에서 전 기간 다시 계산
+SCHEMA = 4               # 계산 방식이 바뀌면 올림 → 다음 실행에서 전 기간 다시 계산 (v4: 정규장 종가)
 MIN_UNIVERSE = 1000      # 이보다 적게 받아지면 수집 실패로 보고 중단(기존 데이터 보존)
 MIN_AMOUNT = 5e8          # 거래대금 5억 원 미만은 제외 (거래가 거의 없는 종목의 급등 = 트렌드 잡음)
 POOL = 150               # 날마다 공식 등락률을 확인할 후보 수 (거래대금 필터로 빠지는 몫까지 넉넉히)
@@ -250,7 +253,8 @@ def parse_official(data):
                         chg = -chg
                 if len(d) == 8 and close and chg is not None:
                     out[d] = {"chg": chg, "close": close,
-                              "vol": _num(o.get("accumulatedTradingVolume"))}
+                              "vol": _num(o.get("accumulatedTradingVolume")),
+                              "high": _num(o.get("highPrice")), "low": _num(o.get("lowPrice"))}
                 return
             for v in o.values():
                 walk(v)
@@ -262,8 +266,28 @@ def parse_official(data):
     return out
 
 
+def yahoo_close(code, days):
+    """야후 파이낸스 일봉 → {YYYYMMDD: 거래소 정규장 종가}. 코스피(.KS)·코스닥(.KQ) 차례로 시도"""
+    rng = "2y" if days > 200 else ("1y" if days > 100 else "6mo")
+    for sfx in (".KS", ".KQ"):
+        try:
+            j = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{code}{sfx}?range={rng}&interval=1d")
+            res = ((j or {}).get("chart") or {}).get("result") or []
+            if not res:
+                continue
+            ts = res[0].get("timestamp") or []
+            cl = (res[0].get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+            s = {datetime.fromtimestamp(t, KST).strftime("%Y%m%d"): float(x) for t, x in zip(ts, cl) if x}
+            if s:
+                return s
+        except Exception:
+            continue
+    return {}
+
+
 def fetch_official(codes, days):
-    """후보 종목의 거래소 공식 일별 등락률 → {(YYYYMMDD, 코드): {...}}"""
+    """후보 종목의 거래소 정규장 일별 등락률·종가 → {(YYYYMMDD, 코드): {...}}
+    네이버 일별 시세(거래량·고저가) + 야후 정규장 종가로 krx_fix"""
     size = min(60, days + 2)
     pages = (days + 2 + size - 1) // size
 
@@ -277,12 +301,17 @@ def fetch_official(codes, days):
                 break
         return res
 
-    official = {}
-    for c, res in zip(codes, pmap(one, codes)):
-        for d, v in res.items():
+    navs = pmap(one, codes)
+    yahoos = pmap(lambda c: yahoo_close(c, days), codes)
+    official, fixed = {}, 0
+    for c, res, yh in zip(codes, navs, yahoos):
+        for d, v in krx_fix(res, yh).items():
             official[(d, c)] = v
+            fixed += v["src"] == "krx"
     got = len({c for _, c in official})
-    print(f"  공식 시세 {got}/{len(codes)}종목")
+    print(f"  공식 시세 {got}/{len(codes)}종목, 야후 정규장 종가 {sum(1 for y in yahoos if y)}/{len(codes)}종목 · {fixed}행 채택")
+    if codes and sum(1 for y in yahoos if y) < len(codes) * 0.5:
+        warn("야후 정규장 종가를 절반도 못 받았습니다 — 넥스트레이드가 섞인 네이버 값으로 계산된 행이 많습니다.")
     if codes and got < len(codes) * 0.5:
         warn(f"공식 시세를 {got}/{len(codes)}종목만 받았습니다 — 나머지는 차트 가격으로 계산합니다.")
     return official
@@ -349,10 +378,11 @@ def main():
         old_schema = json.loads((DATA / "summary.json").read_text(encoding="utf-8")).get("schema", 1)
     except Exception:
         old_schema = SCHEMA
-    if boards and old_schema != SCHEMA:
-        print(f"  계산 방식 변경(v{old_schema}→v{SCHEMA}) → 전 기간 다시 계산")
-        boards = {}
     count = days_needed(boards)
+    if boards and old_schema != SCHEMA:
+        # 기존 기록을 지우지 않고, 가장 오래된 날까지 덮어써서 다시 계산
+        count = int(min(300, len(pd.bdate_range(pd.Timestamp(min(boards)), pd.Timestamp(datetime.now(KST).date()))) + 5))
+        print(f"  계산 방식 변경(v{old_schema}→v{SCHEMA}) → 기존 전 기간({count}거래일) 다시 계산")
     if args.demo:
         meta, price, vol = demo_inputs(BACKFILL_DAYS)
         boards = {}
@@ -372,7 +402,7 @@ def main():
         print(f"3) 공식 등락률 수집 (후보 {len(cands)}종목)")
         official = fetch_official(cands, count)
     new = daily_top(price, meta, vol, n=TOP_N, official=official, pool=POOL, min_amount=MIN_AMOUNT)
-    krx = sum(r["src"] == "krx" for rows in new.values() for r in rows)
+    krx = sum(r["src"] == "krx" for rows in new.values() for r in rows)   # 정규장 종가로 계산된 행
     total = sum(len(rows) for rows in new.values())
     boards.update(new)
     save_boards(boards)

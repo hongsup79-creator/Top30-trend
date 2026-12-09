@@ -122,3 +122,25 @@ def test_min_amount_filters_illiquid():
     rows = daily_top(price, meta, n=30, official=official, min_amount=5e8)["20261112"]
     assert [r["code"] for r in rows] == ["A00002", "A00003"]
     assert rows[0]["rank"] == 1
+
+
+def test_krx_fix_uses_regular_session_close():
+    from top30_core import krx_fix
+    # 코나아이 '26.12. 실제 값: 12/2 네이버 통합 22,450(애프터마켓), 정규장 19,360
+    naver = {"20261201": {"chg": -1.4, "close": 19070, "vol": 1, "high": 19580, "low": 18950},
+             "20261202": {"chg": 18.47, "close": 22450, "vol": 1, "high": 22900, "low": 19000},
+             "20261203": {"chg": 29.91, "close": 25150, "vol": 1, "high": 25150, "low": 25150}}
+    yahoo = {"20261201": 18950, "20261202": 19360, "20261203": 25150}
+    out = krx_fix(naver, yahoo)
+    assert out["20261202"]["close"] == 19360 and out["20261202"]["src"] == "krx"
+    assert abs(out["20261202"]["chg"] - 2.16) < 0.01
+    assert abs(out["20261203"]["chg"] - 29.91) < 0.01
+    assert out["20261201"]["src"] == "naver"          # 전날 값 없음 → 네이버 그대로
+
+
+def test_krx_fix_rejects_out_of_range_yahoo():
+    from top30_core import krx_fix
+    naver = {"20261201": {"chg": 0, "close": 100, "vol": 1, "high": 101, "low": 99},
+             "20261202": {"chg": 5, "close": 105, "vol": 1, "high": 106, "low": 100}}
+    out = krx_fix(naver, {"20261201": 100, "20261202": 50})     # 야후 이상값(범위 밖)
+    assert out["20261202"]["close"] == 105 and out["20261202"]["src"] == "naver"
